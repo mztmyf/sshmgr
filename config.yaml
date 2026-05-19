@@ -1,0 +1,10 @@
+servers:
+  - name: prod-api-01
+    host: 10.0.0.11
+    user: root
+    port: 22
+
+  - name: hk-edge-01
+    host: 172.16.1.10
+    user: admin
+    port: 2222
