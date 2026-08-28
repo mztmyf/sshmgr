@@ -116,11 +116,75 @@ func waitForEnter(message string) {
 	fmt.Scanln()
 }
 
+// generateSSHKey creates a new SSH key pair automatically
+func generateSSHKey() error {
+	home, _ := os.UserHomeDir()
+	keyPath := filepath.Join(home, ".ssh", "id_ed25519")
+	pubKeyPath := keyPath + ".pub"
+
+	fmt.Println("🔐 No SSH key found. Generating one automatically...")
+	fmt.Println()
+
+	// 检查是否已存在公钥（避免重复生成）
+	if _, err := os.Stat(pubKeyPath); err == nil {
+		fmt.Println("✓ SSH key already exists, skipping generation.")
+		return nil
+	}
+
+	// 创建.ssh目录（如果不存在）
+	sshDir := filepath.Dir(keyPath)
+	if err := os.MkdirAll(sshDir, 0700); err != nil {
+		return fmt.Errorf("failed to create .ssh directory: %v", err)
+	}
+
+	// 生成SSH密钥
+	fmt.Printf("Generating SSH key: %s\n", keyPath)
+	fmt.Println("This will only take a moment...")
+	fmt.Println()
+
+	cmd := exec.Command("ssh-keygen", "-t", "ed25519", "-f", keyPath, "-N", "",
+		"-C", fmt.Sprintf("sshmgr@%s", getHostname()))
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("failed to generate SSH key: %v", err)
+	}
+
+	fmt.Println()
+	fmt.Println("✓ SSH key generated successfully!")
+	fmt.Printf("  Private key: %s\n", keyPath)
+	fmt.Printf("  Public key: %s\n", pubKeyPath)
+	fmt.Println()
+
+	// 显示公钥内容，方便用户复制
+	if pubKeyContent, err := os.ReadFile(pubKeyPath); err == nil {
+		fmt.Println("Your public key (for adding to ~/.ssh/authorized_keys):")
+		fmt.Println("--------------------------------------------------------")
+		fmt.Printf("%s\n", string(pubKeyContent))
+		fmt.Println("--------------------------------------------------------")
+	}
+
+	return nil
+}
+
+// getHostname returns the system hostname
+func getHostname() string {
+	if hostname, err := os.Hostname(); err == nil {
+		return hostname
+	}
+	return "local"
+}
+
 func sshConnect(s *Server) {
 	if !hasSSHKey() {
-		fmt.Println("\nNo SSH key found. Run: ssh-keygen -t ed25519")
-		waitForEnter("Press Enter to return...")
-		return
+		if err := generateSSHKey(); err != nil {
+			fmt.Printf("Failed to generate SSH key: %v\n", err)
+			fmt.Println("You can manually generate one with: ssh-keygen -t ed25519")
+			waitForEnter("Press Enter to return...")
+			return
+		}
 	}
 
 	if !checkKeyAuth(s) {
