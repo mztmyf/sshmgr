@@ -14,6 +14,10 @@ import (
 	"gopkg.in/yaml.v2"
 )
 
+// Build information (set by Makefile ldflags)
+var version = "dev"
+var buildTime = "unknown"
+
 // Server config
 type Server struct {
 	Name string `yaml:"name"`
@@ -103,11 +107,19 @@ func copySSHKey(s *Server) error {
 	return cmd.Run()
 }
 
+// waitForEnter prompts user to press Enter before continuing
+func waitForEnter(message string) {
+	if message == "" {
+		message = "Press Enter to continue..."
+	}
+	fmt.Printf("\n%s\n", message)
+	fmt.Scanln()
+}
+
 func sshConnect(s *Server) {
 	if !hasSSHKey() {
 		fmt.Println("\nNo SSH key found. Run: ssh-keygen -t ed25519")
-		fmt.Println("Press Enter to return...")
-		fmt.Scanln()
+		waitForEnter("Press Enter to return...")
 		return
 	}
 
@@ -115,8 +127,7 @@ func sshConnect(s *Server) {
 		fmt.Printf("\nFirst time connecting to %s. Setting up passwordless login...\n", s.address())
 		if err := copySSHKey(s); err != nil {
 			fmt.Printf("ssh-copy-id failed: %v\n", err)
-			fmt.Println("Press Enter to return...")
-			fmt.Scanln()
+			waitForEnter("Press Enter to return...")
 			return
 		}
 		fmt.Println("Passwordless login configured!")
@@ -128,8 +139,7 @@ func sshConnect(s *Server) {
 	cmd.Stderr = os.Stderr
 	cmd.Run()
 
-	fmt.Println("\nPress Enter to return...")
-	fmt.Scanln()
+	waitForEnter("Press Enter to return...")
 }
 
 // --- TUI ---
@@ -159,11 +169,12 @@ type model struct {
 	selected   *Server
 
 	// form state
-	formFields []textinput.Model
-	formIndex  int
-	formTitle  string
-	formDone   bool
-	formActive bool
+	formFields   []textinput.Model
+	formIndex    int
+	formTitle    string
+	formDone     bool
+	formActive   bool
+	formError    string // 添加错误信息显示
 }
 
 func newModel(cfgPath string, cfg *Config) model {
@@ -238,6 +249,7 @@ func (m *model) startForm(title string, s Server) {
 	m.formActive = true
 	m.formDone = false
 	m.formIndex = 0
+	m.formError = "" // 清除之前的错误
 
 	portStr := ""
 	if s.Port > 0 {
@@ -281,6 +293,13 @@ func (m *model) updateForm(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.formIndex++
 				m.formFields[m.formIndex].Focus()
 			} else {
+				// 提交表单时进行验证
+				m.formError = ""
+				_, err := m.formToServer()
+				if err != nil {
+					m.formError = err.Error()
+					return m, nil
+				}
 				m.formDone = true
 				m.formActive = false
 				return m, tea.Quit
@@ -305,14 +324,42 @@ func (m *model) updateForm(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-func (m *model) formToServer() Server {
-	port, _ := strconv.Atoi(strings.TrimSpace(m.formFields[3].Value()))
-	return Server{
-		Name: strings.TrimSpace(m.formFields[0].Value()),
-		Host: strings.TrimSpace(m.formFields[1].Value()),
-		User: strings.TrimSpace(m.formFields[2].Value()),
-		Port: port,
+func (m *model) formToServer() (*Server, error) {
+	name := strings.TrimSpace(m.formFields[0].Value())
+	host := strings.TrimSpace(m.formFields[1].Value())
+	user := strings.TrimSpace(m.formFields[2].Value())
+	portStr := strings.TrimSpace(m.formFields[3].Value())
+
+	// 验证必填字段
+	if name == "" {
+		return nil, fmt.Errorf("server name is required")
 	}
+	if host == "" {
+		return nil, fmt.Errorf("host is required")
+	}
+	if user == "" {
+		return nil, fmt.Errorf("user is required")
+	}
+
+	// 验证端口
+	port := 22 // 默认端口
+	if portStr != "" {
+		var err error
+		port, err = strconv.Atoi(portStr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid port number: %v", err)
+		}
+		if port <= 0 || port > 65535 {
+			return nil, fmt.Errorf("port must be between 1 and 65535")
+		}
+	}
+
+	return &Server{
+		Name: name,
+		Host: host,
+		User: user,
+		Port: port,
+	}, nil
 }
 
 func (m *model) View() string {
@@ -327,6 +374,12 @@ func (m *model) View() string {
 			}
 			b.WriteString(fmt.Sprintf("  %s %s: %s\n", cursor, label, m.formFields[i].View()))
 		}
+
+		// 显示错误信息
+		if m.formError != "" {
+			b.WriteString(fmt.Sprintf("\n  Error: %s\n", m.formError))
+		}
+
 		b.WriteString("\n  Tab=next  Esc=cancel  Enter=submit")
 		return b.String()
 	}
@@ -346,10 +399,21 @@ func main() {
 		switch arg {
 		case "-h", "--help":
 			fmt.Println("sshmgr - SSH connection manager")
+			fmt.Printf("Version: %s (built: %s)\n", version, buildTime)
 			fmt.Println()
 			fmt.Printf("Config file: %s\n", cfgPath)
 			fmt.Println()
 			fmt.Println("Usage: sshmgr")
+			fmt.Println()
+			fmt.Println("TUI Key Bindings:")
+			fmt.Println("  Enter    - Connect to selected server")
+			fmt.Println("  a        - Add new server")
+			fmt.Println("  e        - Edit selected server")
+			fmt.Println("  d        - Delete selected server")
+			fmt.Println("  q/Ctrl+C - Quit")
+			return
+		case "-v", "--version":
+			fmt.Printf("sshmgr version %s (built: %s)\n", version, buildTime)
 			return
 		}
 	}
@@ -384,23 +448,38 @@ func main() {
 
 		case actionAdd:
 			if result.formDone {
-				s := result.formToServer()
-				if s.Name != "" && s.Host != "" {
-					cfg.Servers = append(cfg.Servers, s)
-					writeConfig(cfgPath, cfg)
+				s, err := result.formToServer()
+				if err != nil {
+					// 表单验证失败，重新进入TUI显示错误
+					fmt.Printf("Form validation error: %v\n", err)
+					waitForEnter("")
+					continue
+				}
+				cfg.Servers = append(cfg.Servers, *s)
+				if err := writeConfig(cfgPath, cfg); err != nil {
+					fmt.Printf("Failed to save config: %v\n", err)
+					waitForEnter("")
 				}
 			}
 
 		case actionEdit:
 			if result.formDone && result.selected != nil {
-				newServer := result.formToServer()
+				newServer, err := result.formToServer()
+				if err != nil {
+					fmt.Printf("Invalid server configuration: %v\n", err)
+					waitForEnter("")
+					continue
+				}
 				for i, s := range cfg.Servers {
 					if s.Name == result.selected.Name {
-						cfg.Servers[i] = newServer
+						cfg.Servers[i] = *newServer
 						break
 					}
 				}
-				writeConfig(cfgPath, cfg)
+				if err := writeConfig(cfgPath, cfg); err != nil {
+					fmt.Printf("Failed to save config: %v\n", err)
+					waitForEnter("")
+				}
 			}
 
 		case actionDelete:
@@ -411,7 +490,10 @@ func main() {
 						break
 					}
 				}
-				writeConfig(cfgPath, cfg)
+				if err := writeConfig(cfgPath, cfg); err != nil {
+					fmt.Printf("Failed to save config: %v\n", err)
+					waitForEnter("")
+				}
 			}
 
 		case actionNone:
